@@ -122,11 +122,16 @@ NIGHTLY_MAINTENANCE_WAIT_S = 120.0
 # scheduler started a SECOND full pass 15 minutes later, on top of the first.
 # Two passes over one graph is what the observed `database is locked` was made of.
 #
-# 600 s covers the measured maximum by ~1.4x. This is a ceiling on *waiting*, not
-# on the work: the hook keeps running past it regardless (`timed_step` records the
-# real cost after the fact), so the number's only job is to be far enough out that
-# a normal pass never trips it.
-NIGHTLY_LAYER_BUDGET_S = 600
+# 600 s covered the 14.10.2026 user-layer maximum by ~1.4x, but not the agent
+# layer that grew since: measured on the live hermes base, 21.12 and 24.12.2026,
+# `agent graph_enrich` ran 616–940 s across nine passes. Every one of those
+# tripped the 600 s budget, the pass returned 'running', the cycle stayed open
+# and the whole pass came round again every ~15 minutes. 1800 s covers the
+# measured maximum by ~1.9x. This is a ceiling on *waiting*, not on the work:
+# the hook keeps running past it regardless (`timed_step` records the real cost
+# after the fact), so the number's only job is to be far enough out that a
+# normal pass never trips it.
+NIGHTLY_LAYER_BUDGET_S = 1800
 
 # A pass whose `_await_on_main_loop(...).result(timeout=)` expired leaves its
 # coroutine RUNNING on the main loop — the timeout abandons, it does not cancel
@@ -136,7 +141,13 @@ NIGHTLY_LAYER_BUDGET_S = 600
 # unfinished-job guard therefore refuses a retry while work is still pending, but
 # not forever — a pass still unfinished after this long is treated as lost, so
 # the nightly can never be blocked permanently by a coroutine that never returns.
-NIGHTLY_INFLIGHT_GRACE_S = 1800.0
+#
+# Measured from `_nightly_started_at` (pass start), so it must exceed what a
+# legitimate pass can take: both layer waits at NIGHTLY_LAYER_BUDGET_S plus the
+# bounded steps after them. With the layer ceiling at 1800 s that is ~1 hour;
+# 5400 s leaves the margin, and the grace check only runs on ticks between
+# passes anyway.
+NIGHTLY_INFLIGHT_GRACE_S = 5400.0
 
 
 class BackupCron:
@@ -362,6 +373,14 @@ class BackupCron:
         self._pending_futures = [f for f in self._pending_futures if not f.done()]
         if not self._pending_futures:
             self._nightly_started_at = 0.0
+            # A carried-over nightly lock belongs to abandoned work, and that
+            # work is gone now: this is the one place that sees the list empty
+            # without the done-callback having run for it (the grace branch
+            # below is never reached — there is nothing left to wait for).
+            # Without this the fd outlived its work and the base answered
+            # `Nightly pass skipped: the maintenance lock was held` for days
+            # (hermes, 21-24.12.2026) until the process restarted.
+            self._release_nightly_lock_if_idle()
             return False
         if self._nightly_started_at and now - self._nightly_started_at > NIGHTLY_INFLIGHT_GRACE_S:
             logger.warning(

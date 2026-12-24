@@ -599,6 +599,38 @@ def test_stuck_work_does_not_hold_the_lock_forever(tmp_path, monkeypatch) -> Non
     assert _free_maintenance(tmp_path), "замок не отдан вместе с потерянной работой"
 
 
+def test_completed_abandoned_work_hands_the_carried_lock_back(tmp_path) -> None:
+    """Завершившаяся брошенная работа обязана вернуть замок и на пути "список пуст".
+
+    Живой случай 21.12.2026 (hermes): проход закончился строкой
+    `Holding the maintenance lock until 1 abandoned job(s) finish`, брошенное
+    задание завершилось через 23 мс, но замок остался за процессом на трое
+    суток. Каждая следующая попытка ночного прохода выжидала свои 120 с на
+    `acquire` и логировала `Nightly pass skipped: the maintenance lock was
+    held for the whole 120 s wait` — ночная гигиена не работала до перезапуска
+    шлюза. Причина: `_nightly_busy` отфильтровывает завершённые future в
+    пустой список и возвращается без `_release_nightly_lock_if_idle`, а
+    грейс-ветка до лока уже не доходит — список пуст.
+    """
+    import concurrent.futures
+    import time as _time
+
+    cron = _cron(tmp_path, last_nightly_age_h=48)
+    done = concurrent.futures.Future()
+    done.set_result(None)  # брошенная работа уже завершилась
+    cron._pending_futures.append(done)
+    cron._nightly_started_at = _time.time()
+
+    from shared import maintenance_lock
+
+    fd = maintenance_lock.acquire(tmp_path)
+    assert fd is not None
+    cron._nightly_lock_fd = fd
+
+    assert cron._nightly_busy(_time.time()) is False, "завершённая работа не должна блокировать проход"
+    assert _free_maintenance(tmp_path), "завершённая брошенная работа обязана вернуть замок"
+
+
 def test_a_skipped_pass_does_not_clear_the_failure_ladder(tmp_path, monkeypatch) -> None:
     """Пропуск из-за занятого замка — не успех, и не повод обнулить бэкофф.
 
